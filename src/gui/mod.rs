@@ -28,14 +28,15 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationActivationPolicy,
-    NSApplicationDelegate, NSApplicationTerminateReply, NSControlStateValueMixed,
-    NSControlStateValueOn, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem,
-    NSTextField, NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidWakeNotification,
+    NSApplicationDelegate, NSApplicationTerminateReply, NSColor, NSControlStateValueMixed,
+    NSControlStateValueOn, NSFont, NSFontAttributeName, NSForegroundColorAttributeName, NSImage,
+    NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar, NSStatusItem, NSTextField,
+    NSVariableStatusItemLength, NSWorkspace, NSWorkspaceDidWakeNotification,
     NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    ns_string, NSData, NSNotification, NSObject, NSObjectProtocol, NSPoint, NSRect, NSRunLoop,
-    NSSize, NSString, NSURL,
+    ns_string, NSData, NSDictionary, NSMutableAttributedString, NSNotification, NSObject,
+    NSObjectProtocol, NSPoint, NSRect, NSRunLoop, NSSize, NSString, NSURL,
 };
 use tokio::{
     runtime::Runtime,
@@ -101,7 +102,13 @@ fn redraw() {
 /// An accessory app has to bring itself forward before showing a window, or the window opens
 /// behind other apps without keyboard focus.
 fn come_forward(mtm: MainThreadMarker) {
-    NSApplication::sharedApplication(mtm).activate();
+    let app = NSApplication::sharedApplication(mtm);
+    if system::macos_at_least(14, 0) {
+        app.activate();
+    } else {
+        #[allow(deprecated)]
+        app.activateIgnoringOtherApps(true);
+    }
 }
 
 /// Runs `f` on the main thread from the run loop rather than from a main queue block. Anything
@@ -145,10 +152,7 @@ fn status_icon(svg: &[u8], fallback: &NSString) -> Option<Retained<NSImage>> {
         .filter(|image| image.size().height > 0.0);
     let Some(image) = image else {
         warn!("can't read the status icon, using {fallback}");
-        return NSImage::imageWithSystemSymbolName_accessibilityDescription(
-            fallback,
-            Some(ns_string!("usbip")),
-        );
+        return symbol(fallback, ns_string!("usbip"));
     };
     let size = image.size();
     image.setSize(NSSize::new(
@@ -365,10 +369,12 @@ impl App {
             menu.addItem(&self.item("Add Server…", Some(sel!(addServer:)), ""));
         }
         for server in &model.servers {
-            menu.addItem(&NSMenuItem::sectionHeaderWithTitle(
-                &NSString::from_str(&server.input),
-                mtm,
-            ));
+            let header = if system::macos_at_least(14, 0) {
+                NSMenuItem::sectionHeaderWithTitle(&NSString::from_str(&server.input), mtm)
+            } else {
+                self.item(&server.input, None, "")
+            };
+            menu.addItem(&header);
             let mut busids: Vec<&str> = Vec::new();
             match &server.devices {
                 None => menu.addItem(&self.status_line("Loading…")),
@@ -425,9 +431,9 @@ impl App {
             Some(State::Ejecting | State::Detaching) => self.item(&title, None, ""),
             _ => self.toggle_item(&title, key),
         };
-        if let Some(image) = NSImage::imageWithSystemSymbolName_accessibilityDescription(
+        if let Some(image) = symbol(
             &NSString::from_str(kind_symbol(kind)),
-            Some(&NSString::from_str(kind.label())),
+            &NSString::from_str(kind.label()),
         ) {
             item.setImage(Some(&image));
         }
@@ -457,7 +463,11 @@ impl App {
             item.setToolTip(Some(&NSString::from_str(&state)));
             subtitle += &format!("\n{state}");
         }
-        item.setSubtitle(Some(&NSString::from_str(&subtitle)));
+        if system::macos_at_least(14, 4) {
+            item.setSubtitle(Some(&NSString::from_str(&subtitle)));
+        } else {
+            item.setAttributedTitle(Some(&two_line_title(&title, &subtitle)));
+        }
         item
     }
 
@@ -602,10 +612,7 @@ impl App {
             if let Some((label, e)) = failure {
                 outside_main_queue(move || {
                     with_app(|app| {
-                        app.show_alert(
-                            &format!("{label} is still in use"),
-                            &format!("{e}\n\nQuit the apps using it and try again."),
-                        )
+                        app.show_alert(&format!("{label} is still attached"), &format!("{e}."))
                     })
                 });
             }
@@ -885,4 +892,35 @@ pub fn run() -> ExitCode {
     delegate.check_for_updates();
     app.run();
     ExitCode::SUCCESS
+}
+
+/// A title over a smaller, dimmed second line, the way menu item subtitles look from macOS 14.4.
+fn two_line_title(title: &str, subtitle: &str) -> Retained<NSMutableAttributedString> {
+    let styled = |text: &str, font: Retained<NSFont>, color: Retained<NSColor>| {
+        let keys = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
+        let values: [&AnyObject; 2] = [font.as_ref(), color.as_ref()];
+        let attributes = NSDictionary::from_slices(&keys, &values);
+        unsafe {
+            NSMutableAttributedString::initWithString_attributes(
+                NSMutableAttributedString::alloc(),
+                &NSString::from_str(text),
+                Some(&attributes),
+            )
+        }
+    };
+    let result = styled(title, NSFont::menuFontOfSize(0.0), NSColor::labelColor());
+    result.appendAttributedString(&styled(
+        &format!("\n{subtitle}"),
+        NSFont::menuFontOfSize(NSFont::smallSystemFontSize()),
+        NSColor::secondaryLabelColor(),
+    ));
+    result
+}
+
+/// An SF Symbol, or None on macOS 10.15, which predates them.
+fn symbol(name: &NSString, description: &NSString) -> Option<Retained<NSImage>> {
+    if !system::macos_at_least(11, 0) {
+        return None;
+    }
+    NSImage::imageWithSystemSymbolName_accessibilityDescription(name, Some(description))
 }

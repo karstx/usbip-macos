@@ -1,0 +1,108 @@
+name: Release
+
+# Builds with no secrets, then signs and notarizes in a job that runs only Apple's tools and
+# packaging/package-app.sh, so no build dependency ever runs next to the Developer ID key.
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@382a9ed9481c7c1f94f68b72ef105b3417c73877 # v32.1.0
+      - id: version
+        run: |
+          VERSION=$(nix eval --raw .#app.version)
+          [ "$GITHUB_REF_NAME" = "v$VERSION" ] || { echo "::error::tag $GITHUB_REF_NAME does not match version $VERSION in Cargo.toml"; exit 1; }
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: |
+          nix build .#app
+          tar -czf usbip.app.tar.gz -C result/Applications usbip.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: usbip.app.tar.gz
+          retention-days: 1
+
+  sign:
+    needs: build
+    runs-on: macos-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: app
+      - name: Set up signing
+        env:
+          DEVELOPER_ID_P12: ${{ secrets.DEVELOPER_ID_P12 }}
+          DEVELOPER_ID_PASSWORD: ${{ secrets.DEVELOPER_ID_PASSWORD }}
+          PROVISIONING_PROFILE: ${{ secrets.PROVISIONING_PROFILE }}
+          NOTARY_KEY: ${{ secrets.NOTARY_KEY }}
+        run: |
+          umask 077
+          KEYCHAIN=$RUNNER_TEMP/signing.keychain-db
+          PASSWORD=$(uuidgen)
+          security create-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 3600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASSWORD" "$KEYCHAIN"
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          base64 --decode <<<"$DEVELOPER_ID_P12" > "$RUNNER_TEMP/identity.p12"
+          security import "$RUNNER_TEMP/identity.p12" -k "$KEYCHAIN" -P "$DEVELOPER_ID_PASSWORD" -T /usr/bin/codesign
+          rm "$RUNNER_TEMP/identity.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$PASSWORD" "$KEYCHAIN" >/dev/null
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | awk '/Developer ID Application/ { print $2; exit }')
+          [ -n "$IDENTITY" ] || { echo "::error::no Developer ID Application identity in DEVELOPER_ID_P12"; exit 1; }
+          base64 --decode <<<"$PROVISIONING_PROFILE" > "$RUNNER_TEMP/usbip.provisionprofile"
+          base64 --decode <<<"$NOTARY_KEY" > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "KEYCHAIN=$KEYCHAIN"
+            echo "IDENTITY=$IDENTITY"
+            echo "PROFILE=$RUNNER_TEMP/usbip.provisionprofile"
+            echo "NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+          } >> "$GITHUB_ENV"
+      - name: Sign and notarize
+        env:
+          NOTARY_KEY_ID: ${{ secrets.NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.NOTARY_ISSUER }}
+        run: |
+          mkdir unsigned
+          tar -xzf usbip.app.tar.gz -C unsigned
+          APP=$PWD/unsigned/usbip.app ENTITLEMENTS=$PWD/entitlements.plist \
+            bash -euo pipefail packaging/package-app.sh artifacts
+          spctl --assess --type execute --verbose artifacts/usbip.app
+          xcrun stapler validate artifacts/usbip-$VERSION.dmg
+          cd artifacts && shasum -a 256 usbip-$VERSION.dmg > SHA256SUMS
+      - name: Remove signing material
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/usbip.provisionprofile" "$RUNNER_TEMP/notary.p8"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/usbip-${{ env.VERSION }}.dmg
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft \
+            --generate-notes artifacts/usbip-$VERSION.dmg artifacts/SHA256SUMS

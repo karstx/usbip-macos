@@ -4,6 +4,16 @@
 
 A [USB/IP](https://usbip.sourceforge.net/) client for macOS.
 
+## Install
+
+Download `usbip-<version>.dmg` from [Releases](https://github.com/karstx/usbip-macos/releases), open it and drag `usbip.app` to Applications. It is signed and notarized, needs macOS 10.15 or later, and attaches devices without root or changes to SIP.
+
+To check that a download was built by this repository's release workflow:
+
+```sh
+gh attestation verify usbip-<version>.dmg -R karstx/usbip-macos
+```
+
 ## Permissions
 
 Attaching a device uses `IOUSBHostControllerInterface`, which needs one of:
