@@ -35,3 +35,7 @@ The app bundle's executable is the same CLI when run with arguments:
 
 - Isochronous devices (most webcams, microphones and speakers) don't work. This is a macOS limitation: `IOUSBHostControllerInterface` doesn't properly support isochronous transfers.
 - UAS disks work, but only as plain mass storage. This is also a macOS limitation: `IOUSBHostControllerInterface` doesn't support the bulk streams UAS needs.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT), at your option.
